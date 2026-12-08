@@ -703,3 +703,25 @@ boilerplates:
         boilerplate: vanilla
         ref:
           branch: main
+
+  - name: laravel-go
+    title: Laravel Go boilerplate
+    repository: wodby/laravel-go-boilerplate
+    managed: false
+    services:
+      - repository: wodby/service-laravel-go
+        manifest: service.yml
+        boilerplate: laravel-go
+        ref:
+          branch: main
+
+  - name: laravel-rust
+    title: Laravel Rust boilerplate
+    repository: wodby/laravel-rust-boilerplate
+    managed: false
+    services:
+      - repository: wodby/service-laravel-rust
+        manifest: service.yml
+        boilerplate: laravel-rust
+        ref:
+          branch: main
