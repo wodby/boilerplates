@@ -15,6 +15,7 @@ from scripts.validate import CatalogError, actual_consumers, catalog_consumers
 ROOT = Path(__file__).resolve().parents[1]
 CATALOG_PATH = ROOT / "boilerplates.yml"
 UPDATER_PATH = ROOT / "scripts" / "update-dependencies.sh"
+SPECIALIZED_UPDATER_PATH = ROOT / "scripts" / "update-specialized.sh"
 WORKFLOW_PATH = ROOT / ".github" / "workflows" / "update.yml"
 
 EXPECTED_BOILERPLATES = {
@@ -325,6 +326,21 @@ _boilerplate_build() {{
             "npm update --package-lock-only --ignore-scripts --allow-remote=all",
             result.stdout,
         )
+
+
+class SpecializedUpdaterTest(unittest.TestCase):
+    def test_lock_only_composer_commands_skip_project_scripts(self):
+        # A lock-only run installs nothing, so a project script that calls an installed binary, as the Drupal CMS
+        # post-update scripts do, would stop the update.
+        commands = [
+            line.strip()
+            for line in SPECIALIZED_UPDATER_PATH.read_text().splitlines()
+            if line.strip().startswith("composer ") and "--no-install" in line
+        ]
+
+        self.assertTrue(commands)
+        for command in commands:
+            self.assertIn("--no-scripts", command)
 
 
 class ServiceManifestConsumerTest(unittest.TestCase):
