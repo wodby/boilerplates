@@ -186,7 +186,7 @@ _update_drupal_vanilla() {
   cp "${recommended}/composer.json" "${recommended}/composer.lock" "${target}"
   (
     cd "${target}"
-    composer require --dev drush/drush --no-install --ignore-platform-reqs --no-security-blocking
+    composer require --dev drush/drush --no-install --no-scripts --ignore-platform-reqs --no-security-blocking
   )
   _commit_and_publish "${target}" "wodby/drupal-vanilla" "Update Drupal 11"
 
@@ -201,7 +201,7 @@ _update_drupal_vanilla() {
   cp "${recommended}/composer.json" "${recommended}/composer.lock" "${target}"
   (
     cd "${target}"
-    composer require --dev drush/drush --no-install --ignore-platform-reqs --no-security-blocking
+    composer require --dev drush/drush --no-install --no-scripts --ignore-platform-reqs --no-security-blocking
   )
   _commit_and_publish "${target}" "wodby/drupal-vanilla" "Update Drupal 10"
 
@@ -234,7 +234,7 @@ _update_wordpress_vanilla() {
       exit 1
     fi
     composer require --no-update "roots/wordpress-no-content:^${latest_major}.0"
-    composer update --no-install --ignore-platform-reqs
+    composer update --no-install --no-scripts --ignore-platform-reqs
   )
   _commit_and_publish "${target}" "wodby/wordpress-vanilla" "Update WordPress"
 }
@@ -272,7 +272,9 @@ _update_drupal_cms() {
       "drupal/drupal_cms_starter:^${latest_ver%%.*}"
     # Resolve for the lowest PHP version the Drupal 11 service offers, so every option can install the lock file.
     composer config platform.php 8.3.0
-    composer update --no-install --ignore-platform-req='ext-*' --no-security-blocking
+    # Upstream's post-update scripts call binaries that the packages install, such as dload. This run only resolves the
+    # lock file and installs nothing, so those binaries are missing and the scripts must not run.
+    composer update --no-install --no-scripts --ignore-platform-req='ext-*' --no-security-blocking
   )
   _commit_and_publish "${target}" "wodby/drupal-cms-template" "Update Drupal CMS 2.x"
 }
