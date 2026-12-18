@@ -116,6 +116,11 @@ boilerplates:
       mode: specialized
     services:
       - repository: wodby/service-drupal-php
+        manifest: 12/service.yml
+        boilerplate: vanilla
+        ref:
+          branch: 12.x
+      - repository: wodby/service-drupal-php
         manifest: 11/service.yml
         boilerplate: vanilla
         ref:
