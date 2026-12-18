@@ -190,6 +190,24 @@ _update_drupal_vanilla() {
   )
   _commit_and_publish "${target}" "wodby/drupal-vanilla" "Update Drupal 11"
 
+  echo "Updating Drupal 12"
+  git -C "${target}" checkout 12.x
+  latest_ver=$(git -C "${recommended}" tag --list '12.*' | grep -P '^12\.[0-9]+\.[0-9]+$' | sort -rV | head -n1 || true)
+  if [[ -z "${latest_ver}" ]]; then
+    echo >&2 "Failed to detect latest Drupal 12 version"
+    return 1
+  fi
+  git -C "${recommended}" checkout "${latest_ver}"
+  cp "${recommended}/composer.json" "${recommended}/composer.lock" "${target}"
+  (
+    cd "${target}"
+    # Drupal 12 needs Drush 15, which has no stable release yet, and Drush 15 needs the 4.x development branch of its
+    # code generator for Symfony 8. Require plain drush/drush, as above, once both have stable releases.
+    composer require --dev "drush/drush:^15@RC" "chi-teck/drupal-code-generator:4.x-dev@dev" \
+      --no-install --no-scripts --ignore-platform-reqs --no-security-blocking
+  )
+  _commit_and_publish "${target}" "wodby/drupal-vanilla" "Update Drupal 12"
+
   echo "Updating Drupal 10"
   git -C "${target}" checkout 10.x
   latest_ver=$(git -C "${recommended}" tag --list '10.*' | grep -P '^10\.[0-9]+\.[0-9]+$' | sort -rV | head -n1 || true)
