@@ -1,4 +1,6 @@
 import json
+import os
+import re
 import shutil
 import subprocess
 import sys
@@ -341,6 +343,215 @@ class SpecializedUpdaterTest(unittest.TestCase):
         self.assertTrue(commands)
         for command in commands:
             self.assertIn("--no-scripts", command)
+
+
+GUZZLE_ADVISORY = {
+    "guzzlehttp/guzzle": [
+        {
+            "advisoryId": "PKSA-m2sm-vwsc-j9wy",
+            "packageName": "guzzlehttp/guzzle",
+            "affectedVersions": ">=7.0.0,<7.19.1|>=8.0.0,<8.8.1",
+            "title": "Example Guzzle advisory",
+            "cve": "CVE-2026-0001",
+            "link": "https://github.com/advisories/GHSA-jxpx-53gf-mvvw",
+        }
+    ]
+}
+
+# Stands in for Composer: answers each audit with the next prepared report and records every other call, with the
+# platform configuration the call would see.
+FAKE_COMPOSER = """#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == "audit" ]]; then
+  next=$(cat "${FAKE_COMPOSER_DIR}/next-audit")
+  echo $((next + 1)) > "${FAKE_COMPOSER_DIR}/next-audit"
+  cat "${FAKE_COMPOSER_DIR}/audit-${next}.json"
+  if [[ -s "${FAKE_COMPOSER_DIR}/audit-${next}.exit" ]]; then
+    exit "$(cat "${FAKE_COMPOSER_DIR}/audit-${next}.exit")"
+  fi
+  exit 0
+fi
+if [[ "$1 $2" == "config --global" ]]; then
+  echo /tmp/composer-cache
+  exit 0
+fi
+platform=$(jq -c . "${COMPOSER_HOME:-/nonexistent}/config.json" 2>/dev/null || echo none)
+printf '%s|%s|%s\\n' "$*" "${platform}" "${COMPOSER_CACHE_DIR:-}" >> "${FAKE_COMPOSER_DIR}/calls"
+"""
+
+
+class ComposerAdvisoryTest(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.temp_dir)
+        self.fake_dir = self.temp_dir / "fake"
+        self.fake_dir.mkdir()
+        bin_dir = self.temp_dir / "bin"
+        bin_dir.mkdir()
+        composer = bin_dir / "composer"
+        composer.write_text(FAKE_COMPOSER)
+        composer.chmod(0o755)
+        (self.fake_dir / "next-audit").write_text("0")
+        self.project = self.temp_dir / "project"
+        self.project.mkdir()
+        self.report = self.temp_dir / "report" / "events.jsonl"
+        self.env = {
+            **os.environ,
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "FAKE_COMPOSER_DIR": str(self.fake_dir),
+            "BOILERPLATE_UPDATE_REPORT_FILE": str(self.report),
+        }
+        self.env.pop("COMPOSER_CACHE_DIR", None)
+
+    def write_lock(self, platform_overrides=None):
+        lock = {"packages": [], "packages-dev": []}
+        if platform_overrides is not None:
+            lock["platform-overrides"] = platform_overrides
+        (self.project / "composer.lock").write_text(json.dumps(lock))
+
+    def queue_audits(self, *reports):
+        # Composer reports no advisories as an empty list and advisories as an object keyed by package, and exits
+        # non-zero when it finds any.
+        for index, report in enumerate(reports):
+            if isinstance(report, str):
+                (self.fake_dir / f"audit-{index}.json").write_text(report)
+                (self.fake_dir / f"audit-{index}.exit").write_text("1")
+                continue
+            (self.fake_dir / f"audit-{index}.json").write_text(json.dumps({"advisories": report}))
+            (self.fake_dir / f"audit-{index}.exit").write_text("1" if report else "")
+
+    def run_function(self, function: str) -> subprocess.CompletedProcess:
+        script = (
+            f'. "{SPECIALIZED_UPDATER_PATH}"; '
+            f'{function} "{self.project}" wodby/drupal-vanilla "Drupal 11"'
+        )
+        return subprocess.run(
+            ["bash", "-c", script],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=self.env,
+        )
+
+    def calls(self) -> list[list[str]]:
+        path = self.fake_dir / "calls"
+        if not path.exists():
+            return []
+        return [line.split("|") for line in path.read_text().splitlines()]
+
+    def report_events(self) -> list[dict]:
+        if not self.report.exists():
+            return []
+        return [json.loads(line) for line in self.report.read_text().splitlines()]
+
+    def test_clean_lock_file_is_left_alone(self):
+        self.write_lock({"php": "8.3.0"})
+        self.queue_audits([])
+
+        result = self.run_function("_update_composer_advisories")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_updates_only_affected_packages_for_upstream_php_version(self):
+        self.write_lock({"php": "8.3.0"})
+        self.queue_audits(GUZZLE_ADVISORY, [])
+
+        result = self.run_function("_update_composer_advisories")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.calls()
+        self.assertEqual(len(calls), 1, calls)
+        args, platform, cache_dir = calls[0]
+        self.assertTrue(args.startswith("update "), args)
+        self.assertTrue(args.endswith(" guzzlehttp/guzzle"), args)
+        for flag in (
+            "--no-install",
+            "--no-scripts",
+            "--with-dependencies",
+            "--minimal-changes",
+            "--ignore-platform-req=ext-*",
+        ):
+            self.assertIn(flag, args.split())
+        # The PHP version comes from the global configuration, so composer.json and its hash stay as upstream's.
+        self.assertNotIn("--ignore-platform-reqs", args.split())
+        self.assertEqual(json.loads(platform), {"config": {"platform": {"php": "8.3.0"}}})
+        self.assertEqual(cache_dir, "/tmp/composer-cache")
+        self.assertEqual(self.report_events(), [])
+
+    def test_ignores_platform_without_upstream_php_version(self):
+        self.write_lock()
+        self.queue_audits(GUZZLE_ADVISORY, [])
+
+        result = self.run_function("_update_composer_advisories")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args, platform, _ = self.calls()[0]
+        self.assertIn("--ignore-platform-reqs", args.split())
+        self.assertEqual(platform, "none")
+
+    def test_fails_when_update_leaves_an_advisory(self):
+        self.write_lock({"php": "8.3.0"})
+        self.queue_audits(GUZZLE_ADVISORY, GUZZLE_ADVISORY)
+
+        result = self.run_function("_update_composer_advisories")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("guzzlehttp/guzzle (CVE-2026-0001", result.stderr)
+        events = self.report_events()
+        self.assertEqual(len(events), 1, events)
+        self.assertEqual(events[0]["type"], "failure")
+        self.assertEqual(events[0]["repo"], "wodby/drupal-vanilla")
+        self.assertIn("Drupal 11", events[0]["message"])
+        self.assertIn("guzzlehttp/guzzle", events[0]["message"])
+
+    def test_assert_fails_on_advisory_and_passes_clean_lock(self):
+        self.write_lock()
+        self.queue_audits(GUZZLE_ADVISORY, [])
+
+        failed = self.run_function("_assert_no_composer_advisories")
+        passed = self.run_function("_assert_no_composer_advisories")
+
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("security advisories", failed.stderr)
+        self.assertEqual(passed.returncode, 0, passed.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_failed_audit_is_an_error_not_a_clean_result(self):
+        self.write_lock()
+        self.queue_audits("https://packagist.org could not be reached")
+
+        result = self.run_function("_assert_no_composer_advisories")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Failed to audit", result.stderr)
+
+    def test_every_drupal_lock_file_is_fixed_and_checked_before_publishing(self):
+        source = SPECIALIZED_UPDATER_PATH.read_text()
+        steps = re.findall(
+            r'(?ms)^  cp "\$\{recommended\}/composer\.json".*?^  _commit_and_publish [^\n]*"Update ([^"]+)"$',
+            source,
+        )
+        self.assertEqual(set(steps), {"Drupal 10", "Drupal 11", "Drupal 12"})
+
+        branch_steps = re.findall(
+            r'(?ms)^  cp "\$\{recommended\}/composer\.json".*?^  _commit_and_publish [^\n]*$',
+            source,
+        )
+        for step in branch_steps:
+            with self.subTest(step=step.splitlines()[-1]):
+                # Fix upstream's lock first, while it still carries upstream's PHP version, then check the lock file
+                # again after Drush joins it.
+                fix = step.index("_update_composer_advisories")
+                require = step.index("composer require")
+                check = step.index("_assert_no_composer_advisories")
+                self.assertLess(fix, require)
+                self.assertLess(require, check)
+
+        cms = source[source.index("_update_drupal_cms() {"):]
+        cms = cms[:cms.index("\n}\n")]
+        self.assertLess(cms.index("composer update"), cms.index("_update_composer_advisories"))
+        self.assertLess(cms.index("_update_composer_advisories"), cms.index("_commit_and_publish"))
 
 
 class ServiceManifestConsumerTest(unittest.TestCase):

@@ -135,6 +135,90 @@ _install_composer() {
   rm -rf "${installer_dir}"
 }
 
+# Prints the security advisories that affect the packages in a project's lock file as JSON: an object keyed by package
+# name, or an empty array when there are none. Abandoned packages are not advisories and do not count.
+_composer_advisories() {
+  local project_dir="${1}"
+  local report
+
+  # The audit exits non-zero when it finds advisories, so judge it by its report, which is missing when it failed.
+  report=$(cd "${project_dir}" && composer audit --locked --format=json --abandoned=ignore --no-interaction) || true
+  if ! jq -e '.advisories | type == "object" or type == "array"' >/dev/null 2>&1 <<<"${report}"; then
+    echo >&2 "Failed to audit ${project_dir}/composer.lock for security advisories"
+    return 1
+  fi
+  jq -c '.advisories' <<<"${report}"
+}
+
+# Fails, naming each advisory, when a package in the project's lock file has a known security advisory, so a weekly
+# update never publishes a lock file that Composer would warn about.
+_assert_no_composer_advisories() {
+  local project_dir="${1}"
+  local slug="${2}"
+  local label="${3}"
+  local advisories
+  local summary
+
+  advisories=$(_composer_advisories "${project_dir}")
+  if jq -e 'length == 0' >/dev/null <<<"${advisories}"; then
+    return 0
+  fi
+
+  summary=$(jq -r '[to_entries[] | .key as $name | .value[]
+    | "\($name) (\(.cve // .advisoryId), affected \(.affectedVersions))"] | unique | join(", ")' <<<"${advisories}")
+  echo >&2 "${label}: the lock file still has packages with security advisories: ${summary}"
+  jq -r 'to_entries[] | .key as $name | .value[] | "  \($name): \(.title) \(.link // "")"' <<<"${advisories}" >&2
+  _report_event "failure" "${slug}" "${label}: lock file has security advisories: ${summary}"
+  return 1
+}
+
+# Upstream lock files lag behind security releases. Update only the packages with advisories, and their dependencies
+# where the fix needs them, and leave the rest of the lock file as upstream resolved it. Then fail if any advisory is
+# left, for example because the fix is outside what the project's constraints allow.
+_update_composer_advisories() {
+  local project_dir="${1}"
+  local slug="${2}"
+  local label="${3}"
+  local advisories
+  local platform_php
+  local composer_home
+  local -a packages
+  local -a platform_args
+
+  advisories=$(_composer_advisories "${project_dir}")
+  mapfile -t packages < <(jq -r 'if type == "object" then keys[] else empty end' <<<"${advisories}")
+  if [[ "${#packages[@]}" == "0" ]]; then
+    return 0
+  fi
+  echo "${label}: updating packages with security advisories: ${packages[*]}"
+
+  # Upstream resolves its lock file for the lowest PHP version the release supports and records that version in the
+  # lock file. Resolve the fix for the same version, so it cannot raise the PHP requirement. Composer reads the setting
+  # from the global configuration too, which leaves the project's composer.json and the lock file's content hash alone.
+  platform_php=$(jq -r '."platform-overrides".php // empty' "${project_dir}/composer.lock")
+  composer_home=$(mktemp -d)
+  if [[ -n "${platform_php}" ]]; then
+    jq -n --arg php "${platform_php}" '{config: {platform: {php: $php}}}' > "${composer_home}/config.json"
+    platform_args=(--ignore-platform-req='ext-*' --ignore-platform-req='lib-*')
+  else
+    platform_args=(--ignore-platform-reqs)
+  fi
+
+  if ! (
+    cd "${project_dir}"
+    COMPOSER_CACHE_DIR="${COMPOSER_CACHE_DIR:-$(composer config --global cache-dir)}" COMPOSER_HOME="${composer_home}" \
+      composer update --no-install --no-scripts --no-interaction --with-dependencies --minimal-changes \
+      "${platform_args[@]}" --no-security-blocking "${packages[@]}"
+  ); then
+    rm -rf "${composer_home}"
+    _report_event "failure" "${slug}" "${label}: failed to update packages with security advisories: ${packages[*]}"
+    return 1
+  fi
+  rm -rf "${composer_home}"
+
+  _assert_no_composer_advisories "${project_dir}" "${slug}" "${label}"
+}
+
 _mirror_upstream_entries() {
   local source_dir="${1}"
   local target_dir="${2}"
@@ -184,10 +268,12 @@ _update_drupal_vanilla() {
   fi
   git -C "${recommended}" checkout "${latest_ver}"
   cp "${recommended}/composer.json" "${recommended}/composer.lock" "${target}"
+  _update_composer_advisories "${target}" "wodby/drupal-vanilla" "Drupal 11"
   (
     cd "${target}"
     composer require --dev drush/drush --no-install --no-scripts --ignore-platform-reqs --no-security-blocking
   )
+  _assert_no_composer_advisories "${target}" "wodby/drupal-vanilla" "Drupal 11"
   _commit_and_publish "${target}" "wodby/drupal-vanilla" "Update Drupal 11"
 
   echo "Updating Drupal 12"
@@ -199,6 +285,7 @@ _update_drupal_vanilla() {
   fi
   git -C "${recommended}" checkout "${latest_ver}"
   cp "${recommended}/composer.json" "${recommended}/composer.lock" "${target}"
+  _update_composer_advisories "${target}" "wodby/drupal-vanilla" "Drupal 12"
   (
     cd "${target}"
     # Drupal 12 needs Drush 15, which has no stable release yet, and Drush 15 needs the 4.x development branch of its
@@ -206,6 +293,7 @@ _update_drupal_vanilla() {
     composer require --dev "drush/drush:^15@RC" "chi-teck/drupal-code-generator:4.x-dev@dev" \
       --no-install --no-scripts --ignore-platform-reqs --no-security-blocking
   )
+  _assert_no_composer_advisories "${target}" "wodby/drupal-vanilla" "Drupal 12"
   _commit_and_publish "${target}" "wodby/drupal-vanilla" "Update Drupal 12"
 
   echo "Updating Drupal 10"
@@ -217,10 +305,12 @@ _update_drupal_vanilla() {
   fi
   git -C "${recommended}" checkout "${latest_ver}"
   cp "${recommended}/composer.json" "${recommended}/composer.lock" "${target}"
+  _update_composer_advisories "${target}" "wodby/drupal-vanilla" "Drupal 10"
   (
     cd "${target}"
     composer require --dev drush/drush --no-install --no-scripts --ignore-platform-reqs --no-security-blocking
   )
+  _assert_no_composer_advisories "${target}" "wodby/drupal-vanilla" "Drupal 10"
   _commit_and_publish "${target}" "wodby/drupal-vanilla" "Update Drupal 10"
 
   echo "Updating Drupal 7"
@@ -294,6 +384,7 @@ _update_drupal_cms() {
     # lock file and installs nothing, so those binaries are missing and the scripts must not run.
     composer update --no-install --no-scripts --ignore-platform-req='ext-*' --no-security-blocking
   )
+  _update_composer_advisories "${target}" "wodby/drupal-cms-template" "Drupal CMS 2.x"
   _commit_and_publish "${target}" "wodby/drupal-cms-template" "Update Drupal CMS 2.x"
 }
 
